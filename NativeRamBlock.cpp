@@ -38,6 +38,7 @@ uint8_t native_ram_block_seed_sha256[32];
 // volatile. These weak no-ops make that configuration linkable; the real UFS
 // implementation provides strong definitions when it is linked.
 unsigned native_ufs_store_mode(void) __attribute__((weak));
+int native_ufs_store_ready(void) __attribute__((weak));
 int native_ufs_store_open(uint64_t, uint64_t *, const char **) __attribute__((weak));
 int native_ufs_store_read(uint64_t, uint32_t, void *) __attribute__((weak));
 int native_ufs_store_write(uint64_t, uint32_t, const void *) __attribute__((weak));
@@ -73,6 +74,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
   uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages, one write or read run
   static constexpr uint32_t kStagePages = 32;
   bool storeAttached = false;
+  static NativeRamBlock *sStoreRetryTarget;
   // Direct mode (the store is open read-write): changed pages live in the store window only, never in RAM; reads of them go to the
   // window. A failed store write stops all further writes (a page the system was told is written must be on the medium).
   bool direct = false, directFailed = false;
@@ -92,13 +94,22 @@ public:
     if (!gate) return;
     IOLockLock(gate);
     if (storeAttached) { IOLockUnlock(gate); return; }
-    storeAttached = true;
     unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
     if (mode && (sparse.pages || isBig) && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
         &native_ufs_store_sync && &native_ufs_store_gpt_check) {
       uint64_t pages = (isBig ? big.bytes : sparse.bytes) / 4096, first = 0;
       const char *why = "";
       native_data_persist_pages = pages;
+      // H895: Data can attach before NativeUfsProbe publishes the root geometry.
+      // Leave the detached state retryable and let the provider wake this exact
+      // instance once, after readiness is established.
+      if (mode == 2 && &native_ufs_store_ready && !native_ufs_store_ready()) {
+        native_data_persist_state = 4;
+        IOLog("NativeRamBlock: persistent store deferred: UFS root not ready\n");
+        IOLockUnlock(gate);
+        return;
+      }
+      storeAttached = true;
       native_data_persist_gpt = native_ufs_store_gpt_check();
       if (!native_ufs_store_open(persist::windowBlocks(pages), &first, &why)) {
         native_data_persist_state = 4;
@@ -153,6 +164,8 @@ public:
         native_data_persist_present = overlay.present;
         native_data_persist_gpt_after = native_ufs_store_gpt_check();
       }
+    } else {
+      storeAttached = true;
     }
     IOLockUnlock(gate);
   }
@@ -191,8 +204,19 @@ public:
   IOReturn getWriteCacheState(bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
   IOReturn doAsyncReadWrite(IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *) override;
+public:
+  static void onUfsStoreReady() {
+    NativeRamBlock *ram = __atomic_load_n(&sStoreRetryTarget, __ATOMIC_ACQUIRE);
+    if (ram) ram->attachStore();
+  }
 };
 OSDefineMetaClassAndStructors(NativeRamBlock, IOBlockStorageDevice)
+NativeRamBlock *NativeRamBlock::sStoreRetryTarget = nullptr;
+
+extern "C" void native_ram_block_store_ready(void)
+{
+  NativeRamBlock::onUfsStoreReady();
+}
 
 bool NativeRamBlock::start(IOService *provider)
 {
@@ -261,6 +285,7 @@ bool NativeRamBlock::start(IOService *provider)
   native_ram_block_bytes = logical;
   native_ram_block_sparse=(sparse.pages||isBig)?1:0;
   native_ram_block_resident_bytes=isBig?big.resident:sparse.pages?sparse.resident:logical;
+  __atomic_store_n(&sStoreRetryTarget, this, __ATOMIC_RELEASE);
   online = true;
   native_ram_block_ready = 1;
   IOLog("NativeRamBlock: online logical=%llu\n", logical);
